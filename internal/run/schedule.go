@@ -232,6 +232,9 @@ type Notification struct {
 var webhookClient = &http.Client{Timeout: 10 * time.Second}
 
 func (r *Runner) hasNotifier(p store.Project) bool {
+	if r.ctx != nil && r.ctx.Err() != nil {
+		return false
+	}
 	return p.WebhookURL != "" || (p.NotifyEmail != "" && r.Mailer != nil)
 }
 
@@ -354,6 +357,9 @@ func (r *Runner) notifyApply(id int64, p store.Project) {
 // has. A failure is logged, never with the webhook's URL, and the run
 // stands as it ended.
 func (r *Runner) deliver(p store.Project, n Notification) {
+	if r.ctx != nil && r.ctx.Err() != nil {
+		return
+	}
 	if p.WebhookURL != "" {
 		if err := postWebhook(p.WebhookURL, n); err != nil {
 			r.Log.Printf("run %d: webhook: %v", n.RunID, err)

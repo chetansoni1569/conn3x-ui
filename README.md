@@ -255,7 +255,7 @@ Add a **drift webhook** to hear about it. When a check finds drift, or fails, th
 
 When a check corrects or converges, the webhook hears twice: once for the drift, and once for what came of it. A plan that waits has `"outcome": "waiting"`, its `run_id` is the plan's, and `text` says why it waits. An apply the schedule made has `"outcome": "corrected"` when it succeeds, or its `status` when it doesn't. A plan that found nothing to change sends nothing more.
 
-Runs a person starts use the same payload when they need someone. A plan that finishes with changes has `"outcome": "waiting"`, its `run_id` is the plan's, and `text` names who started it; a plan with no changes sends nothing, and a plan that fails has `"status": "failed"` and an empty `outcome`. An apply a person approved posts only when it fails, with `"status": "failed"` and an empty `outcome`; a successful apply sends nothing.
+Runs a person starts use the same payload when they need someone. A plan that finishes with changes has `"outcome": "waiting"`, its `run_id` is the plan's, and `text` names who started it; a plan with no changes sends nothing, and a plan that fails has `"status": "failed"` and an empty `outcome`. An apply a person approved posts only when it fails, with `"status": "failed"` and an empty `outcome`; a successful apply sends nothing. Plans started through the API with a token notify the same way, under the token's user.
 
 The URL must be `http://` or `https://`. Webhook URLs often carry a token, so once saved the page shows only the host, and the log never prints it. Leave the field blank to keep the saved one, or tick **Remove the webhook**.
 

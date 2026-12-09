@@ -40,7 +40,7 @@
 <small>Only a site admin can change this, since it lets the schedule change hosts with nobody approving.</small>
 {{end}}<label for="webhook_url">Drift webhook</label>
 <input id="webhook_url" name="webhook_url" autocomplete="off" spellcheck="false" placeholder="https://hooks.slack.com/services/...">
-<small>Gets a JSON POST when a check finds drift or fails.{{with .Data.Form.WebhookHost}} One is set, to {{.}}; leave this blank to keep it.{{end}}</small>
+<small>Gets a JSON POST when a check finds drift, a plan waits for approval, or a run fails.{{with .Data.Form.WebhookHost}} One is set, to {{.}}; leave this blank to keep it.{{end}}</small>
 <label for="notify_email">Drift email</label>
 <input id="notify_email" name="notify_email" value="{{.Data.Form.NotifyEmail}}" placeholder="ops@example.com, oncall@example.com">
 <small>Gets an email whenever a webhook would get a POST.{{if not .Data.HasMail}} This UI has no mail server yet: a site admin starts it with <code>-smtp-addr</code> and <code>-smtp-from</code>.{{end}}</small>

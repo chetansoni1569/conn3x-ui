@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -25,11 +26,19 @@ import (
 
 const testVersionLine = `{"@level":"info","@message":"Conn3x v0.21.0","conn3x":"0.21.0","tofu":"1.13.9","type":"version","ui":"1.2"}`
 
+func waitForInterrupt(ch chan os.Signal, out io.Writer) {
+	<-ch
+	fmt.Fprintln(out, `{"@level":"error","@message":"Error: Interrupted","type":"diagnostic","diagnostic":{"severity":"error","summary":"Interrupted","detail":"the run was stopped"}}`)
+	os.Exit(1)
+}
+
 func TestMain(m *testing.M) {
 	mode := os.Getenv("CONN3X_FAKE")
 	if mode == "" {
 		os.Exit(m.Run())
 	}
+	interrupt := make(chan os.Signal, 1)
+	signal.Notify(interrupt, os.Interrupt)
 	out := os.Stdout
 	for _, a := range os.Args {
 		if path, ok := strings.CutPrefix(a, "-json-into="); ok {
@@ -46,6 +55,9 @@ func TestMain(m *testing.M) {
 		os.MkdirAll(".terraform", 0o755)
 		os.WriteFile(".terraform/terraform.tfstate", []byte(`{"version":3,"backend":{"type":"http"}}`), 0o644)
 	case "plan":
+		if mode == "plan_hang" || mode == "drift_hang" {
+			waitForInterrupt(interrupt, out)
+		}
 		if mode == "plan_fail" {
 			fmt.Fprintln(out, `{"@level":"error","@message":"Error: bad config","type":"diagnostic","diagnostic":{"severity":"error","summary":"bad config","detail":""}}`)
 			os.Exit(1)
@@ -62,6 +74,9 @@ func TestMain(m *testing.M) {
 			}
 		}
 	case "apply":
+		if mode == "apply_hang" {
+			waitForInterrupt(interrupt, out)
+		}
 		if mode == "apply_fail" {
 			fmt.Fprintln(out, `{"@level":"info","@message":"web1 build","type":"apply_errored","hook":{"resource":{"addr":"conn3x_command.box__build[\"web1\"]","resource_type":"conn3x_command","resource_name":"box__build","conn3x":{"circuit":"box","step":"build","host":"web1"}},"action":"create","elapsed_seconds":0.2}}`)
 			fmt.Fprintln(out, `{"@level":"error","@message":"Error: step failed","type":"diagnostic","diagnostic":{"severity":"error","summary":"step failed","detail":""}}`)
@@ -306,6 +321,238 @@ func TestNotifyPlanAndApply(t *testing.T) {
 		}
 		if emails := mailer.take(); len(emails) != 0 {
 			t.Errorf("got emails %q, want none", emails)
+		}
+	})
+}
+
+// waitForSecondVersion blocks until runID has started its plan, apply, or
+// drift step (the first version event comes from init, the second from the
+// step itself).
+func waitForSecondVersion(t *testing.T, st *store.Store, r *Runner, runID int64) {
+	t.Helper()
+	lines, stop := r.Subscribe(runID)
+	defer stop()
+	stored, lastSeq, err := st.Events(context.Background(), runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	versions := 0
+	for _, b := range stored {
+		if strings.Contains(string(b), `"type":"version"`) {
+			versions++
+		}
+	}
+	if versions >= 2 {
+		return
+	}
+	for l := range lines {
+		if l.Done {
+			t.Fatalf("run %d finished before reaching 2nd version", runID)
+		}
+		if l.Seq <= lastSeq {
+			continue
+		}
+		if strings.Contains(string(l.Data), `"type":"version"`) {
+			versions++
+			if versions >= 2 {
+				return
+			}
+		}
+	}
+	t.Fatalf("run %d subscription closed before reaching 2nd version", runID)
+}
+
+func TestNotifyQuiet(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "ui.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	aliceID, err := st.CreateUser(ctx, "alice", "password123")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var got []Notification
+	hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var n Notification
+		if err := json.NewDecoder(r.Body).Decode(&n); err != nil {
+			t.Errorf("decode webhook: %v", err)
+		}
+		mu.Lock()
+		got = append(got, n)
+		mu.Unlock()
+	}))
+	defer hook.Close()
+
+	takeWebhooks := func() []Notification {
+		mu.Lock()
+		defer mu.Unlock()
+		out := slices.Clone(got)
+		got = nil
+		return out
+	}
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := testGitRepo(t)
+	dataDir := t.TempDir()
+
+	newProject := func(name, fake string) store.Project {
+		t.Helper()
+		id, err := st.CreateProject(ctx, store.Project{
+			Name:        name,
+			GitURL:      repo,
+			GitRef:      "main",
+			Path:        ".",
+			Conn3xPath:  exe,
+			Env:         "CONN3X_FAKE=" + fake,
+			WebhookURL:  hook.URL,
+			NotifyEmail: "ops@example.com",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := st.Project(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	t.Run("cancelled plan posts nothing", func(t *testing.T) {
+		mailer := &fakeMailer{}
+		runner := New(ctx, st, dataDir)
+		runner.Log = log.New(io.Discard, "", 0)
+		runner.Mailer = mailer
+		t.Cleanup(runner.Wait)
+
+		p := newProject("cancel-plan", "plan_hang")
+		planID, err := runner.StartPlan(ctx, p, aliceID, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitForSecondVersion(t, st, runner, planID)
+		if err := runner.Cancel(planID); err != nil {
+			t.Fatal(err)
+		}
+		runner.Wait()
+
+		rn, err := st.Run(ctx, planID)
+		if err != nil || rn.Status != store.StatusCancelled {
+			t.Fatalf("run status %q, err %v, want %q", rn.Status, err, store.StatusCancelled)
+		}
+		if ns := takeWebhooks(); len(ns) != 0 {
+			t.Errorf("got webhooks %+v, want none", ns)
+		}
+		if emails := mailer.take(); len(emails) != 0 {
+			t.Errorf("got emails %q, want none", emails)
+		}
+	})
+
+	t.Run("cancelled apply posts nothing", func(t *testing.T) {
+		mailer := &fakeMailer{}
+		runner := New(ctx, st, dataDir)
+		runner.Log = log.New(io.Discard, "", 0)
+		runner.Mailer = mailer
+		t.Cleanup(runner.Wait)
+
+		p := newProject("cancel-apply", "apply_hang")
+		planID, err := runner.StartPlan(ctx, p, aliceID, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		runner.Wait()
+		takeWebhooks() // discard the plan waiting notification
+		mailer.take()
+
+		plan, err := st.Run(ctx, planID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		applyID, err := runner.StartApply(ctx, plan, p, aliceID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitForSecondVersion(t, st, runner, applyID)
+		if err := runner.Cancel(applyID); err != nil {
+			t.Fatal(err)
+		}
+		runner.Wait()
+
+		rn, err := st.Run(ctx, applyID)
+		if err != nil || rn.Status != store.StatusCancelled {
+			t.Fatalf("run status %q, err %v, want %q", rn.Status, err, store.StatusCancelled)
+		}
+		if ns := takeWebhooks(); len(ns) != 0 {
+			t.Errorf("got webhooks %+v, want none", ns)
+		}
+		if emails := mailer.take(); len(emails) != 0 {
+			t.Errorf("got emails %q, want none", emails)
+		}
+	})
+
+	t.Run("shutdown mid-run posts nothing", func(t *testing.T) {
+		for _, kind := range []string{store.KindPlan, store.KindApply, store.KindDrift} {
+			t.Run(kind, func(t *testing.T) {
+				mailer := &fakeMailer{}
+				runCtx, cancelRunner := context.WithCancel(ctx)
+				runner := New(runCtx, st, dataDir)
+				runner.Log = log.New(io.Discard, "", 0)
+				runner.Mailer = mailer
+				t.Cleanup(func() {
+					cancelRunner()
+					runner.Wait()
+				})
+
+				var p store.Project
+				var runID int64
+				var err error
+				switch kind {
+				case store.KindPlan:
+					p = newProject("shutdown-plan", "plan_hang")
+					runID, err = runner.StartPlan(ctx, p, aliceID, nil)
+				case store.KindDrift:
+					p = newProject("shutdown-drift", "drift_hang")
+					runID, err = runner.StartDrift(ctx, p, aliceID)
+				case store.KindApply:
+					p = newProject("shutdown-apply", "apply_hang")
+					planID, perr := runner.StartPlan(ctx, p, aliceID, nil)
+					if perr != nil {
+						t.Fatal(perr)
+					}
+					runner.Wait()
+					takeWebhooks() // discard the plan waiting notification
+					mailer.take()
+					plan, perr := st.Run(ctx, planID)
+					if perr != nil {
+						t.Fatal(perr)
+					}
+					runID, err = runner.StartApply(ctx, plan, p, aliceID)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				waitForSecondVersion(t, st, runner, runID)
+				cancelRunner()
+				runner.Wait()
+
+				rn, err := st.Run(ctx, runID)
+				if err != nil || rn.Status != store.StatusFailed {
+					t.Fatalf("run status %q, err %v, want %q", rn.Status, err, store.StatusFailed)
+				}
+				if ns := takeWebhooks(); len(ns) != 0 {
+					t.Errorf("got webhooks %+v, want none", ns)
+				}
+				if emails := mailer.take(); len(emails) != 0 {
+					t.Errorf("got emails %q, want none", emails)
+				}
+			})
 		}
 	})
 }
