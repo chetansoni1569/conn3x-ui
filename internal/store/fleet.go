@@ -59,7 +59,7 @@ func (s *Store) SaveStepResults(ctx context.Context, runID, projectID int64, res
 // SaveFacts keeps what a data source of type source read about host, the
 // latest for each project, in place of what it read before.
 func (s *Store) SaveFacts(ctx context.Context, projectID int64, host, source string, facts map[string]any, runID int64) error {
-	b, err := json.Marshal(facts)
+	b, err := json.Marshal(noNUL(facts))
 	if err != nil {
 		return err
 	}
@@ -69,9 +69,32 @@ func (s *Store) SaveFacts(ctx context.Context, projectID int64, host, source str
 	return err
 }
 
+// noNUL is v with every NUL taken out of its keys and strings. PostgreSQL's
+// jsonb refuses \u0000, and one such fact would break the hosts page for
+// every host.
+func noNUL(v any) any {
+	switch v := v.(type) {
+	case string:
+		return strings.ReplaceAll(v, "\x00", "")
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for k, e := range v {
+			out[strings.ReplaceAll(k, "\x00", "")] = noNUL(e)
+		}
+		return out
+	case []any:
+		out := make([]any, len(v))
+		for i, e := range v {
+			out[i] = noNUL(e)
+		}
+		return out
+	}
+	return v
+}
+
 // visible keeps a query to the projects userID can view; 0 is a site
 // admin, who sees all of them.
-const visible = "(?1 = 0 OR project_id IN (SELECT project_id FROM roles WHERE user_id = ?1))"
+const visible = "(CAST(?1 AS BIGINT) = 0 OR project_id IN (SELECT project_id FROM roles WHERE user_id = ?1))"
 
 // FleetHost is what the store knows about one host in one project.
 type FleetHost struct {
@@ -234,9 +257,16 @@ type HostSummary struct {
 // HostSummaries lists every host userID can see, with its OS and package
 // count worked out in SQL, so the hosts page doesn't decode every fact.
 func (s *Store) HostSummaries(ctx context.Context, userID int64) ([]HostSummary, error) {
+	os := `trim(COALESCE(json_extract(facts, '$.os_id'), '') || ' ' || COALESCE(json_extract(facts, '$.os_version'), ''))`
+	packages := `(SELECT count(*) FROM json_each(facts, '$.packages'))`
+	if s.db.pg {
+		os = `trim(COALESCE(facts::jsonb ->> 'os_id', '') || ' ' || COALESCE(facts::jsonb ->> 'os_version', ''))`
+		packages = `CASE jsonb_typeof(facts::jsonb -> 'packages') WHEN 'object' THEN (SELECT count(*) FROM jsonb_object_keys(facts::jsonb -> 'packages'))
+			WHEN 'array' THEN jsonb_array_length(facts::jsonb -> 'packages') ELSE 0 END`
+	}
 	rows, err := s.db.QueryContext(ctx, `SELECT host, (SELECT name FROM projects WHERE id = project_id),
-		COALESCE(MAX(CASE source WHEN 'conn3x_host' THEN trim(COALESCE(json_extract(facts, '$.os_id'), '') || ' ' || COALESCE(json_extract(facts, '$.os_version'), '')) END), ''),
-		COALESCE(MAX(CASE source WHEN 'conn3x_packages' THEN (SELECT count(*) FROM json_each(facts, '$.packages')) END), 0),
+		COALESCE(MAX(CASE source WHEN 'conn3x_host' THEN `+os+` END), ''),
+		COALESCE(MAX(CASE source WHEN 'conn3x_packages' THEN `+packages+` END), 0),
 		MAX(at)
 		FROM host_facts WHERE `+visible+` GROUP BY host, project_id ORDER BY host, project_id`, userID)
 	if err != nil {

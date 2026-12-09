@@ -77,7 +77,7 @@ go build -o conn3x-ui .
 
 The first start creates an `admin` account and prints its password to the log, once. Sign in at <http://127.0.0.1:8080>, add a project, press Plan. Then make everyone else an account under [Users](#users-and-roles).
 
-`-data` is where the SQLite database and each run's saved plan live. Back it up like any other file.
+`-data` is where the SQLite database and each run's saved plan live. Back it up like any other file. The database can live in [PostgreSQL](#postgresql-instead-of-sqlite) instead.
 
 Credentials need a key. Without one the UI runs, but won't save or use them:
 
@@ -132,6 +132,46 @@ mv conn3x-ui.key.new conn3x-ui.key
 ```
 
 `CONN3X_UI_KEY` and `CONN3X_UI_NEW_KEY` work in place of the two flags, and so do `-old-key-command` and `-new-key-command`, so a key can move from a file to a KMS, or from one KMS key to another. It's one transaction: if the old key doesn't open every credential, nothing changes. The audit log records the rotation with a count, never a key or a value. Start the UI with the new key; the old one opens nothing any more, but backups of `-data` made before the rotation still need it.
+
+### PostgreSQL instead of SQLite
+
+SQLite is the default, and for one instance it's enough. Speed isn't a reason to switch: a store filled as 2,000 hosts would fill it over 90 days, 1.8 million step results, answers each fleet query in well under a second ([conn3x-ui#72](https://github.com/conn3xorg/conn3x-ui/pull/72)). Switch when you want the database somewhere else: a managed PostgreSQL with its own backups and point-in-time restore.
+
+Make two roles, both with passwords: an owner that creates and migrates the schema, and the role the UI runs as. A run shares the UI's host and its network, which it needs for SSH, so it can reach the database too: never let either role in on `trust` or `peer` auth, or a run signs in as it. A password the runs can't read, or a client certificate they can't, is what keeps them out.
+
+```sql
+CREATE ROLE conn3x_ui_owner LOGIN PASSWORD '...';
+CREATE ROLE conn3x_ui LOGIN PASSWORD '...';
+CREATE DATABASE conn3x_ui OWNER conn3x_ui_owner;
+\c conn3x_ui
+ALTER SCHEMA public OWNER TO conn3x_ui_owner;
+```
+
+Start the UI once with the owner's URL, which creates the schema and the `admin` account, then stop it and give the UI's role what it needs, without the right to change the audit log:
+
+```sql
+GRANT USAGE ON SCHEMA public TO conn3x_ui;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO conn3x_ui;
+REVOKE UPDATE, DELETE ON audit FROM conn3x_ui;
+ALTER DEFAULT PRIVILEGES FOR ROLE conn3x_ui_owner IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO conn3x_ui;
+```
+
+From then on, pass the UI's own URL in a file or in `CONN3X_UI_DATABASE`:
+
+```sh
+(umask 077; echo 'postgres://conn3x_ui:PASSWORD@db.example.com/conn3x_ui?sslmode=verify-full' > conn3x-ui.database)
+./conn3x-ui serve -listen 127.0.0.1:8080 -data ./data -database-file conn3x-ui.database -key-file conn3x-ui.key
+```
+
+When a later release adds to the schema, the UI's role can't, and start stops with `permission denied`: start that release once with the owner's URL, as the first time. Two instances starting at once take turns to migrate.
+
+The audit log's triggers refuse every change and delete, but they're the owner's: the owner can disable them, so keep its password away from the UI's host. On PostgreSQL an entry's ID can skip numbers, since a failed write still uses one up; an export picks up after the last ID it read either way.
+
+`-database URL` takes only a URL with no password in it, such as one that signs in with a client certificate, since any process on the host can read a command line. The UI takes `CONN3X_UI_DATABASE` out of its environment once it's read, so no run inherits it, and it never logs or shows the URL. `PGPASSWORD` gets no such care: every run would inherit it. At start the UI warns when the URL has no password, passfile or client certificate, and when it names another host without `sslmode=verify-full` or `verify-ca`, since anyone in between could then read or change what it sends. It opens at most 10 connections, and gives up after 30 seconds when the database doesn't answer. It's tested on PostgreSQL 17, and needs 12 or later built with ICU, as the official images are.
+
+`-data` is still needed, for each run's saved plan and credentials, and `rotate-key` takes the same `-database-file`. A new database starts empty: nothing copies an existing SQLite store into it yet.
+
+Don't run two instances on one database yet. Each would run every scheduled drift check, two runs of one project could overlap, a run's live output and its Cancel button work only on the instance running it, and an apply needs the saved plan in that instance's `-data`. [conn3x#1769](https://github.com/conn3xorg/conn3x/issues/1769) tracks it.
 
 Listening on anything other than localhost? Put TLS in front. The session cookie is marked Secure off localhost, so plain http to another machine won't sign you in.
 
@@ -642,6 +682,12 @@ Until then, treat it as a lab tool: runs on the UI's own host.
 
 ```sh
 go vet ./... && test -z "$(gofmt -l .)" && go test -race ./...
+```
+
+To run the store's tests against PostgreSQL as well, set `CONN3X_UI_TEST_POSTGRES` to a database's URL; each test makes a schema of its own there and drops it after:
+
+```sh
+CONN3X_UI_TEST_POSTGRES='postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable' go test ./internal/store/
 ```
 
 The tests use the test binary as a fake `conn3x` and serve a bare Git repository over HTTP, so they need only Go and `git`. Set `CONN3X_BIN` to a real `conn3x` to also plan and apply a real configuration against an in-memory `http` backend.

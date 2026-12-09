@@ -6,7 +6,6 @@ package store
 import (
 	"context"
 	"fmt"
-	"path/filepath"
 	"testing"
 	"time"
 )
@@ -15,11 +14,7 @@ import (
 // one host only; both keep to the projects a user can view.
 func TestHostSummariesAndHost(t *testing.T) {
 	ctx := context.Background()
-	s, err := Open(filepath.Join(t.TempDir(), "ui.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	s := open(t)
 	pid, _ := s.CreateProject(ctx, Project{Name: "web", GitURL: "https://e/w.git", GitRef: "main", Path: "."})
 	other, _ := s.CreateProject(ctx, Project{Name: "other", GitURL: "https://e/o.git", GitRef: "main", Path: "."})
 	run, _ := s.CreateRun(ctx, pid, KindDrift, 0)
@@ -63,5 +58,28 @@ func must(t *testing.T, err error) {
 	t.Helper()
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A NUL in a fact, which PostgreSQL's jsonb refuses, is dropped on the way
+// in, so the hosts page still lists every host.
+func TestFactsWithNUL(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	pid, _ := s.CreateProject(ctx, Project{Name: "web", GitURL: "https://e/w.git", GitRef: "main", Path: "."})
+	run, _ := s.CreateRun(ctx, pid, KindDrift, 0)
+	if err := s.SaveFacts(ctx, pid, "web1", "conn3x_host", map[string]any{"os_id": "rocky\x00", "k\x00": []any{"a\x00b"}}, run); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveFacts(ctx, pid, "web1", "conn3x_packages", map[string]any{"packages": map[string]any{"open\x00ssl": "3"}}, run); err != nil {
+		t.Fatal(err)
+	}
+	sums, err := s.HostSummaries(ctx, 0)
+	if err != nil || len(sums) != 1 || sums[0].OS != "rocky" || sums[0].Packages != 1 {
+		t.Fatalf("%+v %v", sums, err)
+	}
+	hosts, err := s.Hosts(ctx, 0, []FactMatch{{"packages", "openssl"}, {"k", "ab"}})
+	if err != nil || len(hosts) != 1 {
+		t.Fatalf("%+v %v", hosts, err)
 	}
 }

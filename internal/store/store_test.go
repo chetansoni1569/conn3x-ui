@@ -10,19 +10,57 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
+	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
+// open is a new, empty store: SQLite, or with CONN3X_UI_TEST_POSTGRES set
+// to a postgres:// URL, a schema of its own in that database.
 func open(t *testing.T) *Store {
-	s, err := Open(filepath.Join(t.TempDir(), "ui.db"))
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "ui.db")
+	if u := os.Getenv("CONN3X_UI_TEST_POSTGRES"); u != "" {
+		path = pgSchema(t, u)
+	}
+	s, err := Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { s.Close() })
 	return s
+}
+
+// pgSchema makes a schema in the database at dsn, dropped when the test
+// ends, and returns dsn with that schema as its search_path.
+func pgSchema(t *testing.T, dsn string) string {
+	t.Helper()
+	admin, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	schema := "test_" + Token(8)
+	if _, err := admin.Exec("CREATE SCHEMA " + schema); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		admin.Exec("DROP SCHEMA " + schema + " CASCADE")
+		admin.Close()
+	})
+	u, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := u.Query()
+	q.Set("search_path", schema)
+	u.RawQuery = q.Encode()
+	return u.String()
 }
 
 func TestProjects(t *testing.T) {
@@ -96,6 +134,41 @@ func TestRunsAndEvents(t *testing.T) {
 	s.DeleteProject(ctx, pid)
 	if _, err := s.Run(ctx, id); !errors.Is(err, ErrNotFound) {
 		t.Errorf("run outlived project: %v", err)
+	}
+}
+
+// Many approvers at once start one apply of a plan, and a run's lines
+// written at once each get their own seq, on either database.
+func TestConcurrentWrites(t *testing.T) {
+	s := open(t)
+	ctx := context.Background()
+	pid, _ := s.CreateProject(ctx, Project{Name: "p"})
+	plan, _ := s.CreateRun(ctx, pid, KindPlan, 0)
+	s.FinishRun(ctx, plan, StatusSucceeded, "")
+	var wg sync.WaitGroup
+	var applied, appended atomic.Int64
+	for range 8 {
+		wg.Go(func() {
+			if _, err := s.CreateApply(ctx, plan, 0); err == nil {
+				applied.Add(1)
+			} else if !errors.Is(err, ErrNotApplicable) {
+				t.Error(err)
+			}
+			for range 10 {
+				if _, err := s.AppendEvent(ctx, plan, []byte("{}")); err != nil {
+					t.Error(err)
+					return
+				}
+				appended.Add(1)
+			}
+		})
+	}
+	wg.Wait()
+	if applied.Load() != 1 {
+		t.Errorf("%d applies of one plan", applied.Load())
+	}
+	if lines, last, err := s.Events(ctx, plan); err != nil || len(lines) != 80 || last != 80 || appended.Load() != 80 {
+		t.Errorf("%d lines, last %d, %d appended: %v", len(lines), last, appended.Load(), err)
 	}
 }
 
@@ -765,5 +838,148 @@ func TestSeeDeliveryKeepsGitHub(t *testing.T) {
 	}
 	if fresh, _ := s.SeeDelivery(ctx, c3.ID, "old"); !fresh {
 		t.Error("a conn3x-ui rule kept a delivery ID past a day")
+	}
+}
+
+// A PostgreSQL store that won't open says so without the URL's password.
+func TestOpenPostgresHidesPassword(t *testing.T) {
+	for _, dsn := range []string{"postgres://ui:s3cret-pw@127.0.0.1:1/ui?connect_timeout=2", "postgres://ui:s3cret-pw@[bad/ui"} {
+		if _, err := Open(dsn); err == nil || strings.Contains(err.Error(), "s3cret-pw") {
+			t.Errorf("%v", err)
+		}
+	}
+}
+
+// An event body or audit detail that isn't valid UTF-8, or holds a NUL,
+// which PostgreSQL refuses, is still written, so an event whose debounce
+// was claimed still starts its run.
+func TestBadText(t *testing.T) {
+	s := open(t)
+	ctx := context.Background()
+	if err := s.SetKey(make([]byte, 32)); err != nil {
+		t.Fatal(err)
+	}
+	pid, _ := s.CreateProject(ctx, Project{Name: "p"})
+	rule, _, err := s.CreateEventRule(ctx, EventRule{ProjectID: pid, Name: "r", Mode: ModeReport})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := "a\x00b\xffc"
+	id, err := s.CreateEventRun(ctx, rule, bad, EventInput{Limit: bad, Env: []string{"TF_VAR_x=" + bad}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body, err := s.EventBody(ctx, id); err != nil || body != "ab\uFFFDc" {
+		t.Errorf("%q %v", body, err)
+	}
+	if err := s.Audit(ctx, Entry{UserName: bad, ProjectName: bad, Action: bad, Detail: bad}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Filters that take an ID, 0 for any, work with IDs past 32 bits, which
+// PostgreSQL would read as int4 from the 0 alone.
+func TestBigIDs(t *testing.T) {
+	s := open(t)
+	ctx := context.Background()
+	const big = 1 << 33
+	if _, err := s.db.Exec("INSERT INTO users (id, name, password_hash, created_at) VALUES (?, 'u', '', '')", big); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec("INSERT INTO projects (id, name, git_url, git_ref, path, conn3x_path, env, created_at, updated_at) VALUES (?, 'p', '', 'main', '.', 'conn3x', '', '', '')", big); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetRole(ctx, big, big, RoleViewer); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Audit(ctx, Entry{UserID: big, UserName: "u", ProjectID: big, ProjectName: "p", Action: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	if es, err := s.AuditLog(ctx, AuditFilter{UserID: big, ProjectID: big}, 10, 0); err != nil || len(es) != 1 {
+		t.Errorf("audit log: %+v %v", es, err)
+	}
+	if err := s.AuditEach(ctx, AuditFilter{UserID: big}, 0, func(Entry) error { return nil }); err != nil {
+		t.Errorf("audit each: %v", err)
+	}
+	if _, err := s.History(ctx, Filter{ProjectID: big, UserID: big}, 10, 0); err != nil {
+		t.Errorf("history: %v", err)
+	}
+	if _, err := s.StepResults(ctx, big, ResultFilter{}, 10); err != nil {
+		t.Errorf("step results: %v", err)
+	}
+	if _, err := s.HostSummaries(ctx, big); err != nil {
+		t.Errorf("host summaries: %v", err)
+	}
+	if _, err := s.CreateAPIToken(ctx, big, "t", 1, ScopeRun, big); err != nil {
+		t.Errorf("token: %v", err)
+	}
+}
+
+// A PostgreSQL that doesn't answer fails Open within connectTimeout.
+func TestOpenPostgresTimeout(t *testing.T) {
+	defer func(d time.Duration) { connectTimeout = d }(connectTimeout)
+	connectTimeout = 500 * time.Millisecond
+	start := time.Now()
+	// 192.0.2.0/24 is TEST-NET-1: nothing answers there.
+	if _, err := Open("postgres://ui@192.0.2.1:5432/ui"); err == nil {
+		t.Fatal("opened a database that isn't there")
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("took %v", d)
+	}
+}
+
+// On PostgreSQL the UI can run as a role with only DML grants, and none
+// to change the audit log, once its owner has migrated the schema.
+func TestPostgresRuntimeRole(t *testing.T) {
+	dsn := os.Getenv("CONN3X_UI_TEST_POSTGRES")
+	if dsn == "" {
+		t.Skip("set CONN3X_UI_TEST_POSTGRES")
+	}
+	owner := pgSchema(t, dsn)
+	s, err := Open(owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	schema := strings.TrimPrefix(regexp.MustCompile(`search_path=\w+`).FindString(owner), "search_path=")
+	role, pw := "role_"+Token(6), Token(12)
+	for _, q := range []string{
+		"CREATE ROLE " + role + " LOGIN PASSWORD '" + pw + "'",
+		"GRANT USAGE ON SCHEMA " + schema + " TO " + role,
+		"GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA " + schema + " TO " + role,
+		"REVOKE UPDATE, DELETE ON audit FROM " + role,
+	} {
+		if _, err := s.db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Close()
+	t.Cleanup(func() {
+		if admin, err := sql.Open("pgx", dsn); err == nil {
+			admin.Exec("DROP OWNED BY " + role)
+			admin.Exec("DROP ROLE " + role)
+			admin.Close()
+		}
+	})
+	u, _ := url.Parse(owner)
+	u.User = url.UserPassword(role, pw)
+	rt, err := Open(u.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	ctx := context.Background()
+	pid, err := rt.CreateProject(ctx, Project{Name: "p"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.CreateRun(ctx, pid, KindPlan, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Audit(ctx, Entry{Action: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.db.Exec("UPDATE audit SET detail = 'x'"); err == nil {
+		t.Error("the runtime role changed the audit log")
 	}
 }
