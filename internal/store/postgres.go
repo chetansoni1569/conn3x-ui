@@ -252,6 +252,9 @@ var pgMigrations = []string{
 	// 3: SQLite's 24, the instance running a run.
 	`ALTER TABLE runs ADD COLUMN instance TEXT NOT NULL DEFAULT '';
 	UPDATE runs SET instance = '` + lostInstance + `' WHERE status IN ('queued', 'running');`,
+	// 4: SQLite's 25, the host pattern a browser-started plan is limited
+	// to (conn3xorg/conn3x#1841).
+	`ALTER TABLE runs ADD COLUMN plan_limit TEXT NOT NULL DEFAULT '';`,
 }
 
 // openPostgres opens the PostgreSQL database at dsn and brings its schema

@@ -8,7 +8,10 @@
   {{range planVars .Data.Project.PlanVars}}<label for="var_{{.}}">{{.}}</label>
   <input id="var_{{.}}" name="var_{{.}}" maxlength="4096" autocomplete="off" spellcheck="false">
   {{end}}{{if .Data.Project.PlanVars}}<small>Each reaches the plan as <code>TF_VAR_name</code>; leave one blank for the configuration's default. The run page and the audit log show these values, so put secrets in Credentials, not here.</small>
-  {{end}}<button class="primary">Plan</button>
+  {{end}}<label for="limit">Limit hosts</label>
+  <input id="limit" name="limit" maxlength="1024" value="{{.Data.PlanLimit}}" autocomplete="off" spellcheck="false">
+  <small>Optional Conn3x host pattern, such as <code>web3</code>, <code>web*</code> or <code>web,!web3</code>. Blank plans every host.</small>
+  <button class="primary">Plan</button>
   <small>Fetches {{.Data.Project.GitRef}} and shows what would change. Nothing is applied.</small>
 </form>
 <form method="post" action="/projects/{{.Data.Project.ID}}/drift" style="display:inline">

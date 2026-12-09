@@ -815,6 +815,49 @@ func TestMigrateKeepsEventRulesConn3xSigned(t *testing.T) {
 	}
 }
 
+func TestMigrateAndKeepPlanLimit(t *testing.T) {
+	path := openAt(t, 24, `INSERT INTO projects (id, name, git_url, git_ref, path, conn3x_path, env, created_at, updated_at) VALUES (1, 'web', 'u', 'main', '.', 'conn3x', '', 't', 't')`)
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	ctx := context.Background()
+	id, err := s.CreatePlanRun(ctx, 1, 0, nil, "web*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rn, err := s.Run(ctx, id)
+	if err != nil || rn.Limit != "web*" {
+		t.Errorf("run %+v, %v", rn, err)
+	}
+	in, err := s.RunEventInput(ctx, id)
+	if err != nil || in.Limit != "web*" {
+		t.Errorf("run input %+v, %v", in, err)
+	}
+
+	if err := s.FinishRun(ctx, id, StatusSucceeded, ""); err != nil {
+		t.Fatal(err)
+	}
+	applyID, err := s.CreateApply(ctx, id, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	apply, err := s.Run(ctx, applyID)
+	if err != nil || apply.Limit != "web*" {
+		t.Errorf("apply %+v, %v; want limit web*", apply, err)
+	}
+	applyIn, err := s.RunEventInput(ctx, applyID)
+	if err != nil || applyIn.Limit != "web*" {
+		t.Errorf("apply input %+v, %v; want limit web*", applyIn, err)
+	}
+	hist, err := s.History(ctx, Filter{ProjectID: 1}, 10, 0)
+	if err != nil || len(hist) != 2 || hist[0].ID != applyID || hist[0].Limit != "web*" {
+		t.Errorf("history %+v, %v", hist, err)
+	}
+}
+
 // A conn3x-ui rule forgets delivery IDs after a day, since its timestamp
 // window refuses anything older. A GitHub rule's request has no timestamp,
 // so it keeps them as long as the rule lasts.

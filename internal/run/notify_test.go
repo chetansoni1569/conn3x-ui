@@ -210,7 +210,7 @@ func TestNotifyPlanAndApply(t *testing.T) {
 
 	t.Run("plan with changes posts waiting and email", func(t *testing.T) {
 		p := newProject("web", "plan_changes", "ops@example.com")
-		planID, err := runner.StartPlan(ctx, p, aliceID, nil)
+		planID, err := runner.StartPlan(ctx, p, aliceID, nil, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -234,7 +234,7 @@ func TestNotifyPlanAndApply(t *testing.T) {
 
 	t.Run("plan with no changes posts nothing", func(t *testing.T) {
 		p := newProject("empty", "plan_empty", "ops@example.com")
-		if _, err := runner.StartPlan(ctx, p, aliceID, nil); err != nil {
+		if _, err := runner.StartPlan(ctx, p, aliceID, nil, ""); err != nil {
 			t.Fatal(err)
 		}
 		runner.Wait()
@@ -249,7 +249,7 @@ func TestNotifyPlanAndApply(t *testing.T) {
 
 	t.Run("failed plan posts failed", func(t *testing.T) {
 		p := newProject("broken", "plan_fail", "")
-		planID, err := runner.StartPlan(ctx, p, aliceID, nil)
+		planID, err := runner.StartPlan(ctx, p, aliceID, nil, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -268,7 +268,7 @@ func TestNotifyPlanAndApply(t *testing.T) {
 
 	t.Run("failed apply posts failed", func(t *testing.T) {
 		p := newProject("web-fail", "apply_fail", "")
-		planID, err := runner.StartPlan(ctx, p, aliceID, nil)
+		planID, err := runner.StartPlan(ctx, p, aliceID, nil, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -299,7 +299,7 @@ func TestNotifyPlanAndApply(t *testing.T) {
 
 	t.Run("successful apply posts nothing", func(t *testing.T) {
 		p := newProject("web-ok", "apply_ok", "ops@example.com")
-		planID, err := runner.StartPlan(ctx, p, aliceID, nil)
+		planID, err := runner.StartPlan(ctx, p, aliceID, nil, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -433,7 +433,7 @@ func TestNotifyQuiet(t *testing.T) {
 		t.Cleanup(runner.Wait)
 
 		p := newProject("cancel-plan", "plan_hang")
-		planID, err := runner.StartPlan(ctx, p, aliceID, nil)
+		planID, err := runner.StartPlan(ctx, p, aliceID, nil, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -463,7 +463,7 @@ func TestNotifyQuiet(t *testing.T) {
 		t.Cleanup(runner.Wait)
 
 		p := newProject("cancel-apply", "apply_hang")
-		planID, err := runner.StartPlan(ctx, p, aliceID, nil)
+		planID, err := runner.StartPlan(ctx, p, aliceID, nil, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -516,13 +516,13 @@ func TestNotifyQuiet(t *testing.T) {
 				switch kind {
 				case store.KindPlan:
 					p = newProject("shutdown-plan", "plan_hang")
-					runID, err = runner.StartPlan(ctx, p, aliceID, nil)
+					runID, err = runner.StartPlan(ctx, p, aliceID, nil, "")
 				case store.KindDrift:
 					p = newProject("shutdown-drift", "drift_hang")
 					runID, err = runner.StartDrift(ctx, p, aliceID)
 				case store.KindApply:
 					p = newProject("shutdown-apply", "apply_hang")
-					planID, perr := runner.StartPlan(ctx, p, aliceID, nil)
+					planID, perr := runner.StartPlan(ctx, p, aliceID, nil, "")
 					if perr != nil {
 						t.Fatal(perr)
 					}
