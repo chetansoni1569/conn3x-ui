@@ -1,0 +1,224 @@
+// Copyright (c) The Conn3x Authors
+// SPDX-License-Identifier: MPL-2.0
+
+package run
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"io/fs"
+	"net/url"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/conn3xorg/conn3x-ui/internal/store"
+)
+
+// sharedStore is a schema of its own in the PostgreSQL database
+// CONN3X_UI_TEST_POSTGRES names, skipping the test without one.
+func sharedStore(t *testing.T) *store.Store {
+	t.Helper()
+	dsn := os.Getenv("CONN3X_UI_TEST_POSTGRES")
+	if dsn == "" {
+		t.Skip("set CONN3X_UI_TEST_POSTGRES")
+	}
+	admin, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	schema := "test_" + store.Token(8)
+	if _, err := admin.Exec("CREATE SCHEMA " + schema); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		admin.Exec("DROP SCHEMA " + schema + " CASCADE")
+		admin.Close()
+	})
+	u, _ := url.Parse(dsn)
+	q := u.Query()
+	q.Set("search_path", schema)
+	u.RawQuery = q.Encode()
+	st, err := store.Open(u.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	return st
+}
+
+func shortLeases(t *testing.T) {
+	old := [4]time.Duration{runLease, scheduleLease, leaseWait, cancelPoll}
+	runLease, scheduleLease, leaseWait, cancelPoll = 2*time.Second, time.Hour, 20*time.Millisecond, 20*time.Millisecond
+	t.Cleanup(func() { runLease, scheduleLease, leaseWait, cancelPoll = old[0], old[1], old[2], old[3] })
+}
+
+// Two instances on one database: a project runs on one at a time, one
+// starts scheduled checks, and a lease another takes stops the run.
+func TestProjectLease(t *testing.T) {
+	st := sharedStore(t)
+	shortLeases(t)
+	ctx := context.Background()
+	a, b := New(ctx, st, t.TempDir()), New(ctx, st, t.TempDir())
+
+	releaseA, err := a.hold(ctx, 1, 7, func(error) { t.Error("a's lease was lost") })
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Renewed past its length, so b still waits.
+	waitCtx, cancel := context.WithTimeoutCause(ctx, runLease*2, ErrCancelled)
+	_, err = b.hold(waitCtx, 2, 7, nil)
+	cancel()
+	if !errors.Is(err, ErrCancelled) {
+		t.Fatalf("b ran project 7 while a had it: %v", err)
+	}
+	// Another project isn't held up.
+	if releaseOther, err := b.hold(ctx, 3, 8, nil); err != nil {
+		t.Fatal(err)
+	} else {
+		releaseOther()
+	}
+	releaseA()
+	releaseB, err := b.hold(ctx, 2, 7, func(error) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	releaseB()
+
+	// A lease somebody else takes cancels the run that had it.
+	lost := make(chan error, 1)
+	release, err := a.hold(ctx, 4, 7, func(err error) { lost <- err })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	st.Release(ctx, projectLease(7), a.instance)
+	if ok, err := st.Lease(ctx, projectLease(7), "thief", time.Hour); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	select {
+	case err := <-lost:
+		if !errors.Is(err, ErrLostLease) {
+			t.Errorf("lost with %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("the run kept going without its lease")
+	}
+
+	if !a.leader(ctx) || b.leader(ctx) || !a.leader(ctx) {
+		t.Error("both instances, or neither, start scheduled checks")
+	}
+}
+
+// A cancel asked for on one instance stops the run on another.
+func TestCancelOnAnotherInstance(t *testing.T) {
+	st := sharedStore(t)
+	shortLeases(t)
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	a, b := New(ctx, st, t.TempDir()), New(ctx, st, t.TempDir())
+	pid, err := st.CreateProject(ctx, store.Project{Name: "web", GitURL: "https://example.com/r.git", GitRef: "main", Path: ".", Conn3xPath: "conn3x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _ := st.CreateRun(ctx, pid, store.KindPlan, 0)
+	runCtx, cancel := context.WithCancelCause(ctx)
+	a.mu.Lock()
+	a.cancels[id] = cancel
+	a.mu.Unlock()
+	watched := make(chan struct{})
+	go func() { a.watchCancels(ctx); close(watched) }()
+
+	if err := b.Cancel(id); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-runCtx.Done():
+		if context.Cause(runCtx) != ErrCancelled {
+			t.Errorf("cancelled with %v", context.Cause(runCtx))
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("b's cancel never reached a")
+	}
+	stop()
+	<-watched
+
+	st.FinishRun(context.Background(), id, store.StatusCancelled, "")
+	if err := b.Cancel(id); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("cancel of a finished run: %v", err)
+	}
+}
+
+// A renewal that errs, or hangs on the database past its own timeout,
+// still stops the run by half the lease, and a stop ends keep at once.
+func TestLeaseRenewalFails(t *testing.T) {
+	shortLeases(t)
+	st, err := store.Open(filepath.Join(t.TempDir(), "ui.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	r := New(context.Background(), st, t.TempDir())
+	hang := make(chan struct{})
+	defer close(hang)
+	for name, renew := range map[string]func(context.Context) (bool, error){
+		"errors":           func(context.Context) (bool, error) { return false, errors.New("connection refused") },
+		"hangs":            func(context.Context) (bool, error) { <-hang; return true, nil }, // ignores its context
+		"another has it":   func(context.Context) (bool, error) { return false, nil },
+		"times out on ctx": func(ctx context.Context) (bool, error) { <-ctx.Done(); return false, ctx.Err() },
+	} {
+		lost := make(chan error, 1)
+		began := time.Now()
+		stop := r.keep(1, began, renew, func(err error) { lost <- err })
+		select {
+		case err := <-lost:
+			if !errors.Is(err, ErrLostLease) {
+				t.Errorf("%s: lost with %v", name, err)
+			}
+			if d := time.Since(began); d > runLease/2+runLease/8 {
+				t.Errorf("%s: stopped after %v, past half the lease", name, d)
+			}
+		case <-time.After(runLease):
+			t.Errorf("%s: the run kept going past the lease", name)
+		}
+		stop()
+	}
+
+	// Renewals that work keep it going past the lease, until stop.
+	lost := make(chan error, 1)
+	stop := r.keep(1, time.Now(), func(context.Context) (bool, error) { return true, nil }, func(err error) { lost <- err })
+	select {
+	case err := <-lost:
+		t.Errorf("renewed, yet lost: %v", err)
+	case <-time.After(2 * runLease):
+	}
+	stop()
+}
+
+// A plan or report is taken only as a regular file of a sane size: a run
+// could leave a link to the credentials key, or a file to fill the memory.
+func TestReadRunWritten(t *testing.T) {
+	dir := t.TempDir()
+	secret := filepath.Join(t.TempDir(), "key")
+	os.WriteFile(secret, []byte("the key"), 0o600)
+	os.WriteFile(filepath.Join(dir, "plan.bin"), []byte("plan"), 0o600)
+	os.Symlink(secret, filepath.Join(dir, "link.json"))
+	os.Mkdir(filepath.Join(dir, "dir.json"), 0o700)
+	big, _ := os.Create(filepath.Join(dir, "big.bin"))
+	big.Truncate(maxRunFile + 1)
+	big.Close()
+
+	if b, err := readRunWritten(filepath.Join(dir, "plan.bin")); err != nil || string(b) != "plan" {
+		t.Errorf("plan: %q %v", b, err)
+	}
+	if _, err := readRunWritten(filepath.Join(dir, "none.json")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("missing: %v", err)
+	}
+	for _, name := range []string{"link.json", "dir.json", "big.bin"} {
+		if b, err := readRunWritten(filepath.Join(dir, name)); err == nil {
+			t.Errorf("%s read: %q", name, b)
+		}
+	}
+}

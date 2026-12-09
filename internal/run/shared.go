@@ -1,0 +1,190 @@
+// Copyright (c) The Conn3x Authors
+// SPDX-License-Identifier: MPL-2.0
+
+package run
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+)
+
+// When several instances share a PostgreSQL database (conn3xorg/conn3x#1769),
+// a lease on each project keeps two of them from running it at once, a
+// lease on the schedule lets one of them start scheduled checks, and
+// cancel requests in the database reach whichever instance has the run.
+// On SQLite the store hands out every lease at once, and none of this
+// waits or polls.
+
+// The leases' lengths, and how often a waiting run or a cancel watch
+// looks again. Tests shorten them.
+var (
+	runLease      = 2 * time.Minute
+	scheduleLease = 3 * time.Minute // longer than a Tick's minute
+	leaseWait     = 2 * time.Second
+	cancelPoll    = 2 * time.Second
+)
+
+// ErrLostLease is why a run's context ended when its project's lease
+// couldn't be renewed, so another instance may have taken it.
+var ErrLostLease = errors.New("this instance couldn't renew its lease on the project, so another may run it: stopped")
+
+func projectLease(projectID int64) string { return fmt.Sprintf("project %d", projectID) }
+
+// hold waits for project projectID's lease, which keeps any other instance
+// from running it, then keeps it renewed until release. A lease that can't
+// be renewed in time cancels run id with ErrLostLease. Cancelling ctx while
+// it waits is its error.
+func (r *Runner) hold(ctx context.Context, id, projectID int64, cancel context.CancelCauseFunc) (release func(), err error) {
+	if !r.Store.Shared() {
+		return func() {}, nil
+	}
+	name := projectLease(projectID)
+	var since time.Time
+	for waited := false; ; waited = true {
+		since = time.Now()
+		ok, err := r.Store.Lease(ctx, name, r.instance, runLease)
+		if ok {
+			break
+		}
+		if err != nil && ctx.Err() == nil {
+			r.Log.Printf("run %d: lease: %v", id, err)
+		}
+		if !waited {
+			r.note(id, "Waiting for another instance's run of this project to finish")
+		}
+		select {
+		case <-ctx.Done():
+			return nil, context.Cause(ctx)
+		case <-time.After(leaseWait):
+		}
+	}
+	stop := r.keep(id, since, func(ctx context.Context) (bool, error) {
+		return r.Store.Lease(ctx, name, r.instance, runLease)
+	}, cancel)
+	return func() {
+		stop()
+		if err := r.Store.Release(context.Background(), name, r.instance); err != nil {
+			r.Log.Printf("run %d: lease: %v", id, err)
+		}
+	}, nil
+}
+
+// keep renews a run's lease with renew every runLease/8, each try given
+// runLease/12, until stop. since is when the last renewal that worked
+// began; the database set the lease to end no earlier than runLease after
+// it. A lease taken from it, or none renewed within runLease/2 of since,
+// cancels the run with ErrLostLease. That deadline is a timer of its own,
+// so a renewal stuck on the database can't hold it back, and it leaves
+// conn3x half the lease, more than its 30 s to stop after the interrupt,
+// before another instance could start the project.
+func (r *Runner) keep(id int64, since time.Time, renew func(context.Context) (bool, error), cancel context.CancelCauseFunc) (stop func()) {
+	type result struct {
+		began time.Time
+		ok    bool
+		err   error
+	}
+	lease := runLease
+	quit, done := make(chan struct{}), make(chan struct{})
+	lose := func(why string) {
+		cancel(ErrLostLease)
+		r.Log.Printf("run %d: lease: %s", id, why)
+		r.note(id, upperFirst(ErrLostLease.Error()))
+	}
+	go func() {
+		defer close(done)
+		deadline := time.NewTimer(lease/2 - time.Since(since))
+		defer deadline.Stop()
+		tick := time.NewTicker(lease / 8)
+		defer tick.Stop()
+		results := make(chan result, 1)
+		busy := false
+		for {
+			select {
+			case <-quit:
+				return
+			case <-deadline.C:
+				lose("not renewed in time")
+				return
+			case <-tick.C:
+				if busy {
+					continue // the last try hasn't come back yet
+				}
+				busy = true
+				go func() {
+					ctx, cancel := context.WithTimeout(context.Background(), lease/12)
+					defer cancel()
+					began := time.Now()
+					ok, err := renew(ctx)
+					results <- result{began, ok, err}
+				}()
+			case res := <-results:
+				busy = false
+				switch {
+				case res.ok:
+					if !deadline.Stop() {
+						select {
+						case <-deadline.C:
+						default:
+						}
+					}
+					deadline.Reset(lease/2 - time.Since(res.began))
+				case res.err == nil:
+					lose("another instance has it")
+					return
+				default:
+					r.Log.Printf("run %d: lease: %v", id, res.err)
+				}
+			}
+		}
+	}()
+	return func() {
+		close(quit)
+		<-done
+	}
+}
+
+// leader says whether this instance starts scheduled checks now, taking or
+// renewing the schedule's lease.
+func (r *Runner) leader(ctx context.Context) bool {
+	ok, err := r.Store.Lease(ctx, "schedule", r.instance, scheduleLease)
+	if err != nil {
+		r.Log.Printf("schedule: lease: %v", err)
+	}
+	return ok
+}
+
+// watchCancels cancels this instance's runs that somebody asked to cancel
+// on another, until ctx is done.
+func (r *Runner) watchCancels(ctx context.Context) {
+	t := time.NewTicker(cancelPoll)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		r.mu.Lock()
+		n := len(r.cancels)
+		r.mu.Unlock()
+		if n == 0 {
+			continue
+		}
+		ids, err := r.Store.CancelRequests(ctx)
+		if err != nil {
+			if ctx.Err() == nil {
+				r.Log.Printf("cancel: %v", err)
+			}
+			continue
+		}
+		r.mu.Lock()
+		for _, id := range ids {
+			if cancel := r.cancels[id]; cancel != nil {
+				cancel(ErrCancelled)
+			}
+		}
+		r.mu.Unlock()
+	}
+}

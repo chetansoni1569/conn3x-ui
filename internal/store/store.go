@@ -601,6 +601,39 @@ func (s *Store) CreateRunEnv(ctx context.Context, projectID int64, kind string, 
 	return id, err
 }
 
+// CreateScheduledDrift is CreateRun of a drift check by the schedule, but
+// ErrNotApplicable while the project's newest drift check hasn't finished,
+// as Tick already checks. In the database, the check holds when two
+// instances each think they start scheduled checks, as for a moment while
+// the schedule's lease changes hands.
+func (s *Store) CreateScheduledDrift(ctx context.Context, projectID int64) (int64, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	if s.db.pg {
+		// The second instance waits here, then sees the first's run.
+		if _, err := tx.ExecContext(ctx, "SELECT id FROM projects WHERE id = ? FOR UPDATE", projectID); err != nil {
+			return 0, err
+		}
+	}
+	var busy int
+	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM runs WHERE id = (SELECT MAX(id) FROM runs WHERE project_id = ? AND kind = ?) AND status IN (?, ?)",
+		projectID, KindDrift, StatusQueued, StatusRunning).Scan(&busy); err != nil {
+		return 0, err
+	}
+	if busy > 0 {
+		return 0, ErrNotApplicable
+	}
+	var id int64
+	if err := tx.QueryRowContext(ctx, "INSERT INTO runs (project_id, kind, status, created_at, by_schedule) VALUES (?, ?, ?, ?, ?) RETURNING id",
+		projectID, KindDrift, StatusQueued, now(), true).Scan(&id); err != nil {
+		return 0, err
+	}
+	return id, tx.Commit()
+}
+
 // ErrNotApplicable is a plan that can't be applied: it hasn't succeeded,
 // it was applied already, or the project has a newer plan.
 var ErrNotApplicable = errors.New("this plan can't be applied any more: it has been applied, or a newer plan has been made since")
@@ -655,6 +688,11 @@ func (s *Store) SetRunVersion(ctx context.Context, id int64, version string) err
 // FinishRun records the final status. errMsg is empty on success.
 func (s *Store) FinishRun(ctx context.Context, id int64, status, errMsg string) error {
 	_, err := s.db.ExecContext(ctx, "UPDATE runs SET status=?, error=?, finished_at=? WHERE id=?", status, errMsg, now(), id)
+	if err == nil && s.db.pg {
+		// shortcut: a cancel asked for just after this is left behind,
+		// one small row that cancels nothing; sweep them if that adds up.
+		_, err = s.db.ExecContext(ctx, "DELETE FROM run_cancels WHERE run_id=?", id)
+	}
 	return err
 }
 
@@ -988,9 +1026,18 @@ func (s *Store) RotateKey(ctx context.Context, newKey []byte) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	var removed int
+	if s.db.pg {
+		if removed, err = resealFiles(ctx, tx, s.aead, next.aead); err != nil {
+			return 0, err
+		}
+	}
 	detail := fmt.Sprintf("%d credentials", len(all))
 	if rules > 0 {
 		detail += fmt.Sprintf(", %d event rules", rules)
+	}
+	if removed > 0 {
+		detail += fmt.Sprintf(", %d saved plans or reports that wouldn't open removed", removed)
 	}
 	if _, err := tx.ExecContext(ctx, auditInsert, now(), 0, "", 0, "", "credentials key rotated", detail); err != nil {
 		return 0, err
