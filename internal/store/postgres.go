@@ -249,6 +249,9 @@ var pgMigrations = []string{
 		name TEXT PRIMARY KEY,
 		value BYTEA NOT NULL
 	);`,
+	// 3: SQLite's 24, the instance running a run.
+	`ALTER TABLE runs ADD COLUMN instance TEXT NOT NULL DEFAULT '';
+	UPDATE runs SET instance = '` + lostInstance + `' WHERE status IN ('queued', 'running');`,
 }
 
 // openPostgres opens the PostgreSQL database at dsn and brings its schema
@@ -263,7 +266,7 @@ func openPostgres(dsn string) (*Store, error) {
 	// fits beside it.
 	sqlDB.SetMaxOpenConns(10)
 	sqlDB.SetMaxIdleConns(10)
-	s := &Store{db: &db{DB: sqlDB, pg: true}}
+	s := &Store{db: &db{DB: sqlDB, pg: true}, instance: Token(8)}
 	// A database that doesn't answer fails start, rather than hanging it.
 	ctx, cancel := context.WithTimeout(context.Background(), connectTimeout)
 	defer cancel()
