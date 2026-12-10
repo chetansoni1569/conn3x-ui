@@ -701,8 +701,13 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) startPlan(w http.ResponseWriter, r *http.Request) {
-	p, _, ok := s.allowed(w, r, id(r), store.RolePlanner)
+	p, role, ok := s.allowed(w, r, id(r), store.RolePlanner)
 	if !ok {
+		return
+	}
+	limit, err := run.ValidatePlanLimit(r.PostFormValue("limit"))
+	if err != nil {
+		s.projectPageWith(w, r, p, p, role, http.StatusBadRequest, err.Error(), map[string]any{"PlanLimit": strings.TrimSpace(r.PostFormValue("limit"))})
 		return
 	}
 	// Each var_<name> field is a value for variable <name>; StartPlan
@@ -713,7 +718,7 @@ func (s *Server) startPlan(w http.ResponseWriter, r *http.Request) {
 			vars[name] = strings.Join(v, "\n") // a name sent twice is refused, as a newline
 		}
 	}
-	runID, err := s.Runner.StartPlan(r.Context(), p, sess(r).user.ID, vars)
+	runID, err := s.Runner.StartPlan(r.Context(), p, sess(r).user.ID, vars, limit)
 	if errors.Is(err, run.ErrPlanVar) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -725,6 +730,9 @@ func (s *Server) startPlan(w http.ResponseWriter, r *http.Request) {
 	detail := fmt.Sprintf("run %d", runID)
 	if env, _ := run.PlanVarEnv(p, vars); len(env) > 0 {
 		detail += fmt.Sprintf(" with %q", env)
+	}
+	if limit != "" {
+		detail += fmt.Sprintf(", limited to %q", limit)
 	}
 	s.audit(r.Context(), sess(r).user, p, "plan", detail)
 	http.Redirect(w, r, fmt.Sprintf("/runs/%d", runID), http.StatusSeeOther)
@@ -872,7 +880,11 @@ func (s *Server) startApply(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
-	s.audit(r.Context(), sess(r).user, d.Project, "apply", fmt.Sprintf("run %d, of plan %d", runID, d.Run.ID))
+	detail := fmt.Sprintf("run %d, of plan %d", runID, d.Run.ID)
+	if d.Run.Limit != "" {
+		detail += fmt.Sprintf(", limited to %q", d.Run.Limit)
+	}
+	s.audit(r.Context(), sess(r).user, d.Project, "apply", detail)
 	http.Redirect(w, r, fmt.Sprintf("/runs/%d", runID), http.StatusSeeOther)
 }
 

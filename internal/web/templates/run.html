@@ -27,6 +27,7 @@
     {{if .Data.Run.StartedAt.Valid}} · started {{.Data.Run.StartedAt.String}}{{end}}
     {{if .Data.Run.FinishedAt.Valid}} · finished {{.Data.Run.FinishedAt.String}}{{end}}
   </p>
+  {{with .Data.Run.Limit}}<p>Limited to <code>{{.}}</code></p>{{end}}
   {{if .Data.Run.PlanRunID.Valid}}<p>Applies <a href="/runs/{{.Data.Run.PlanRunID.Int64}}">plan {{.Data.Run.PlanRunID.Int64}}</a>{{if .Data.Run.ApprovedAt.Valid}}, approved by {{if .Data.Run.ApprovedByName.Valid}}{{.Data.Run.ApprovedByName.String}}{{else if .Data.Run.EventRule}}event rule {{.Data.Run.EventRule}}{{else if .Data.Run.BySchedule}}the schedule{{else}}a removed user{{end}} at {{.Data.Run.ApprovedAt.String}}{{end}}.</p>{{end}}
   {{if .Data.CanCancel}}
   <form method="post" action="/runs/{{.Data.Run.ID}}/cancel" style="display:inline">

@@ -312,7 +312,7 @@ func TestEventLimitAndVars(t *testing.T) {
 		log.Write(l)
 		log.WriteByte('\n')
 	}
-	if !strings.Contains(log.String(), "-limit==web1,=web2") {
+	if !strings.Contains(log.String(), `-limit=\"=web1,=web2\"`) {
 		t.Errorf("the run didn't plan with -limit:\n%s", log.String())
 	}
 

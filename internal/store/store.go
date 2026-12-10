@@ -298,6 +298,9 @@ var migrations = []string{
 	// get one that never comes back.
 	`ALTER TABLE runs ADD COLUMN instance TEXT NOT NULL DEFAULT '';
 	UPDATE runs SET instance = '` + lostInstance + `' WHERE status IN ('queued', 'running');`,
+	// 25: the host pattern a browser-started plan is limited to
+	// (conn3xorg/conn3x#1841).
+	`ALTER TABLE runs ADD COLUMN plan_limit TEXT NOT NULL DEFAULT '';`,
 }
 
 // lostInstance is the instance of runs left unfinished before runs had
@@ -580,6 +583,8 @@ type Run struct {
 	// EventRule is the name of the event rule that started the run, or ""
 	// for one it didn't. It stays when the rule is deleted.
 	EventRule string
+	// Limit is the host pattern a plan or event run is limited to.
+	Limit string
 }
 
 // Finished is true once the run has a final status.
@@ -589,13 +594,14 @@ func (r Run) Finished() bool {
 
 const runCols = "id, project_id, kind, status, commit_sha, conn3x_version, error, created_by, " +
 	"(SELECT name FROM users WHERE users.id = runs.created_by), (SELECT name FROM projects WHERE projects.id = runs.project_id), created_at, started_at, finished_at, " +
-	"plan_run_id, approved_by, (SELECT name FROM users WHERE users.id = runs.approved_by), approved_at, outcome, by_schedule, event_rule_name"
+	"plan_run_id, approved_by, (SELECT name FROM users WHERE users.id = runs.approved_by), approved_at, outcome, by_schedule, event_rule_name, " +
+	"CASE WHEN plan_limit != '' THEN plan_limit ELSE event_limit END"
 
 // scanRun reads runCols, then any extra columns into extra.
 func scanRun(row interface{ Scan(...any) error }, extra ...any) (Run, error) {
 	var r Run
 	err := row.Scan(append([]any{&r.ID, &r.ProjectID, &r.Kind, &r.Status, &r.CommitSHA, &r.Conn3xVersion, &r.Error, &r.CreatedBy, &r.CreatedByName, &r.ProjectName, &r.CreatedAt, &r.StartedAt, &r.FinishedAt,
-		&r.PlanRunID, &r.ApprovedBy, &r.ApprovedByName, &r.ApprovedAt, &r.Outcome, &r.BySchedule, &r.EventRule}, extra...)...)
+		&r.PlanRunID, &r.ApprovedBy, &r.ApprovedByName, &r.ApprovedAt, &r.Outcome, &r.BySchedule, &r.EventRule, &r.Limit}, extra...)...)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrNotFound
 	}
@@ -608,12 +614,16 @@ func (s *Store) CreateRun(ctx context.Context, projectID int64, kind string, use
 	return s.CreateRunEnv(ctx, projectID, kind, userID, nil)
 }
 
-// CreateRunEnv is CreateRun with env, NAME=value entries the run gets, kept
-// where an event's variables are so RunEventInput hands them to the run.
+// CreateRunEnv is CreateRun with env, NAME=value entries the run gets,
+// which RunEventInput hands to the run.
 func (s *Store) CreateRunEnv(ctx context.Context, projectID int64, kind string, userID int64, env []string) (int64, error) {
+	return s.createRun(ctx, projectID, kind, userID, env, "")
+}
+
+func (s *Store) createRun(ctx context.Context, projectID int64, kind string, userID int64, env []string, limit string) (int64, error) {
 	var id int64
-	err := s.db.QueryRowContext(ctx, "INSERT INTO runs (project_id, kind, status, created_by, created_at, by_schedule, event_env, instance) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
-		projectID, kind, StatusQueued, sql.NullInt64{Int64: userID, Valid: userID != 0}, now(), userID == 0, strings.Join(env, "\n"), s.instance).Scan(&id)
+	err := s.db.QueryRowContext(ctx, "INSERT INTO runs (project_id, kind, status, created_by, created_at, by_schedule, event_env, plan_limit, instance) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+		projectID, kind, StatusQueued, sql.NullInt64{Int64: userID, Valid: userID != 0}, now(), userID == 0, strings.Join(env, "\n"), limit, s.instance).Scan(&id)
 	return id, err
 }
 
@@ -650,6 +660,11 @@ func (s *Store) CreateScheduledDrift(ctx context.Context, projectID int64) (int6
 	return id, tx.Commit()
 }
 
+// CreatePlanRun adds a queued plan run with its variables and host limit.
+func (s *Store) CreatePlanRun(ctx context.Context, projectID, userID int64, env []string, limit string) (int64, error) {
+	return s.createRun(ctx, projectID, KindPlan, userID, env, limit)
+}
+
 // ErrNotApplicable is a plan that can't be applied: it hasn't succeeded,
 // it was applied already, or the project has a newer plan.
 var ErrNotApplicable = errors.New("this plan can't be applied any more: it has been applied, or a newer plan has been made since")
@@ -673,8 +688,8 @@ func (s *Store) CreateApply(ctx context.Context, planID, userID int64) (int64, e
 	t := now()
 	user := sql.NullInt64{Int64: userID, Valid: userID != 0}
 	var id int64
-	err := s.db.QueryRowContext(ctx, "INSERT INTO runs (project_id, kind, status, created_by, created_at, plan_run_id, approved_by, approved_at, by_schedule, instance) "+
-		"SELECT p.project_id, ?, ?, CAST(? AS BIGINT), ?, p.id, CAST(? AS BIGINT), ?, CAST(? AS INTEGER), CAST(? AS TEXT) "+applicable+" RETURNING id", KindApply, StatusQueued, user, t, user, t, userID == 0, s.instance, planID).Scan(&id)
+	err := s.db.QueryRowContext(ctx, "INSERT INTO runs (project_id, kind, status, created_by, created_at, plan_run_id, approved_by, approved_at, by_schedule, plan_limit, instance) "+
+		"SELECT p.project_id, ?, ?, CAST(? AS BIGINT), ?, p.id, CAST(? AS BIGINT), ?, CAST(? AS INTEGER), CASE WHEN p.plan_limit != '' THEN p.plan_limit ELSE p.event_limit END, CAST(? AS TEXT) "+applicable+" RETURNING id", KindApply, StatusQueued, user, t, user, t, userID == 0, s.instance, planID).Scan(&id)
 	// On PostgreSQL two approvers at once can both pass the check; its
 	// unique runs_plan refuses the second.
 	if errors.Is(err, sql.ErrNoRows) || IsDuplicate(err) {

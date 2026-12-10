@@ -193,7 +193,7 @@ func (s *Server) apiStart(w http.ResponseWriter, r *http.Request, kind string) {
 	var runID int64
 	detail := ""
 	if kind == store.KindPlan {
-		runID, err = s.Runner.StartPlan(r.Context(), p, se.user.ID, body.Variables)
+		runID, err = s.Runner.StartPlan(r.Context(), p, se.user.ID, body.Variables, "")
 		if env, _ := run.PlanVarEnv(p, body.Variables); len(env) > 0 {
 			detail = fmt.Sprintf(" with %q", env)
 		}

@@ -238,12 +238,12 @@ func (s *Store) InheritEvent(ctx context.Context, id, from int64) error {
 	return err
 }
 
-// RunEventInput is what a run took from the event that started it, empty
-// for a run no event started.
+// RunEventInput is the limit and variables a run took from its event or
+// browser form, empty for an unrestricted run with no variables.
 func (s *Store) RunEventInput(ctx context.Context, runID int64) (EventInput, error) {
 	var in EventInput
 	var env string
-	err := s.db.QueryRowContext(ctx, "SELECT event_limit, event_env FROM runs WHERE id=?", runID).Scan(&in.Limit, &env)
+	err := s.db.QueryRowContext(ctx, "SELECT CASE WHEN plan_limit != '' THEN plan_limit ELSE event_limit END, event_env FROM runs WHERE id=?", runID).Scan(&in.Limit, &env)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrNotFound
 	}

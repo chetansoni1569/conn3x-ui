@@ -95,6 +95,8 @@ func TestMain(m *testing.M) {
 			os.WriteFile(".terraform/terraform.tfstate", []byte(`{"version":3,"backend":{"type":"http"}}`), 0o644)
 		}
 	case "plan":
+		args, _ := json.Marshal(os.Args[2:])
+		fmt.Fprintf(out, "{\"type\":\"conn3x_fake\",\"@message\":%q}\n", "arguments "+string(args))
 		// A -limit naming a host it doesn't have matches nothing, as conn3x
 		// warns, and a plan finds no changes.
 		// A -limit with a host it has and one it hasn't plans the first, and
@@ -427,6 +429,12 @@ func TestPlanFromBrowser(t *testing.T) {
 	if !strings.Contains(joined, "git clone --depth 1 --branch main") || !strings.Contains(joined, "Conn3x v0.21.0") || !strings.Contains(joined, "Plan: 2 to add") {
 		t.Errorf("events:\n%s", joined)
 	}
+	if strings.Contains(joined, "-limit=") {
+		t.Errorf("an unrestricted plan got a host limit:\n%s", joined)
+	}
+	if rn, err := e.st.Run(context.Background(), 1); err != nil || rn.Limit != "" {
+		t.Errorf("unrestricted run limit = %q, %v", rn.Limit, err)
+	}
 
 	_, body := e.get(runPath)
 	for _, want := range []string{`class="status succeeded"`, "commit", sha[:10], "Conn3x 0.21.0", "<h3>web1</h3>", "<h3>web2</h3>", "box.build", "box.deploy", "2 to add, 1 to change"} {
@@ -458,6 +466,153 @@ func TestPlanFromBrowser(t *testing.T) {
 	e.post(project+"/delete", url.Values{"csrf": {e.csrf(project)}})
 	if resp, _ := e.get(runPath); resp.StatusCode != 404 {
 		t.Errorf("run outlived its project: %d", resp.StatusCode)
+	}
+}
+
+func TestPlanLimit(t *testing.T) {
+	e := setup(t)
+	exe, _ := os.Executable()
+	repo, _ := gitServer(t, map[string]string{"main.tf": "# circuits\n"})
+	e.login(t)
+	project := e.createProject(t, "web", repo, ".", exe, "CONN3X_FAKE=plan")
+
+	startLimitedPlan := func(pattern string) (string, []string) {
+		t.Helper()
+		resp := e.post(project+"/plan", url.Values{"csrf": {e.csrf(project)}, "limit": {pattern}})
+		runPath := resp.Header.Get("Location")
+		if resp.StatusCode != http.StatusSeeOther || !strings.HasPrefix(runPath, "/runs/") {
+			t.Fatalf("plan with limit %q: %d %s", pattern, resp.StatusCode, runPath)
+		}
+		es, err := e.Get(e.base + runPath + "/events")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer es.Body.Close()
+		sc := bufio.NewScanner(es.Body)
+		events, done := readEvents(sc, nil)
+		if !done {
+			t.Fatalf("plan stream ended without done: %v", sc.Err())
+		}
+		return runPath, events
+	}
+
+	var lastPlanPath string
+	var lastPlanID int64
+	for _, pattern := range []string{"web*", "web1 -destroy", " web3 "} {
+		runPath, events := startLimitedPlan(pattern)
+		want := strings.TrimSpace(pattern)
+		wantCmd := fmt.Sprintf("conn3x plan -input=false -out=plan.bin -limit=%q", want)
+		if joined := strings.Join(events, "\n"); !strings.Contains(joined, wantCmd) {
+			t.Errorf("plan did not log quoted -limit argument %q:\n%s", wantCmd, joined)
+		} else if strings.Contains(joined, " -limit="+want) {
+			t.Errorf("plan logged unquoted -limit=%s:\n%s", want, joined)
+		} else if !strings.Contains(joined, `arguments ["-json","-input=false","-out=plan.bin","-limit=`+want+`"]`) {
+			t.Errorf("limit %q was not passed as one argument:\n%s", want, joined)
+		}
+		runID, _ := strconv.ParseInt(strings.TrimPrefix(runPath, "/runs/"), 10, 64)
+		rn, err := e.st.Run(context.Background(), runID)
+		if err != nil || rn.Limit != want {
+			t.Errorf("stored run limit = %q, %v; want %q", rn.Limit, err, want)
+		}
+		in, err := e.st.RunEventInput(context.Background(), runID)
+		if err != nil || in.Limit != want {
+			t.Errorf("run input limit = %q, %v; want %q", in.Limit, err, want)
+		}
+		if _, body := e.get(runPath); !strings.Contains(body, "Limited to <code>"+want+"</code>") {
+			t.Errorf("run page omits %q:\n%s", want, body)
+		} else if apply := strings.Index(body, `action="`+runPath+`/apply"`); apply >= 0 && strings.Index(body, "Limited to") > apply {
+			t.Errorf("run page shows Apply before its host limit %q:\n%s", want, body)
+		}
+		lastPlanPath = runPath
+		lastPlanID = runID
+	}
+
+	applyPath, _ := e.apply(t, lastPlanPath)
+	applyID, _ := strconv.ParseInt(strings.TrimPrefix(applyPath, "/runs/"), 10, 64)
+	applyRun, err := e.st.Run(context.Background(), applyID)
+	if err != nil || applyRun.Limit != "web3" {
+		t.Errorf("applied run limit = %q, %v; want %q", applyRun.Limit, err, "web3")
+	}
+	if _, body := e.get(applyPath); !strings.Contains(body, "Limited to <code>web3</code>") {
+		t.Errorf("apply page omits host limit:\n%s", body)
+	}
+
+	_, history := e.get("/runs")
+	for _, want := range []string{"<code>web3</code>", "<code>web*</code>"} {
+		if !strings.Contains(history, want) {
+			t.Errorf("run history omits %q:\n%s", want, history)
+		}
+	}
+	if applyRow := regexp.MustCompile(fmt.Sprintf(`(?s)apply of %d.*?<td><code>web3</code></td>`, lastPlanID)); !applyRow.MatchString(history) {
+		t.Errorf("run history omits host limit on apply row:\n%s", history)
+	}
+	audit := strings.Join(auditLines(t, e.st), "\n")
+	for _, want := range []string{`limited to "web3"`, `limited to "web*"`, fmt.Sprintf(`apply run %d, of plan %d, limited to "web3"`, applyID, lastPlanID)} {
+		if !strings.Contains(audit, want) {
+			t.Errorf("audit log omits %q:\n%s", want, audit)
+		}
+	}
+	_, auditPage := e.get("/audit")
+	for _, want := range []string{"limited to", "web3", "web*"} {
+		if !strings.Contains(auditPage, want) {
+			t.Errorf("audit page omits %q:\n%s", want, auditPage)
+		}
+	}
+
+	ghostPath, _ := startLimitedPlan("ghost")
+	ghostID, _ := strconv.ParseInt(strings.TrimPrefix(ghostPath, "/runs/"), 10, 64)
+	ghostRun, err := e.st.Run(context.Background(), ghostID)
+	if err != nil || ghostRun.Status != store.StatusFailed || !strings.Contains(ghostRun.Error, "the host limit matched no host in this project, so nothing was planned") || strings.Contains(strings.ToLower(ghostRun.Error), "alert") {
+		t.Errorf("unmatched plan run = %+v, %v", ghostRun, err)
+	}
+	if _, body := e.get(ghostPath); strings.Contains(strings.ToLower(body), "alert") || !strings.Contains(body, "the host limit matched no host in this project, so nothing was planned") {
+		t.Errorf("unmatched plan page has wrong message:\n%s", body)
+	}
+
+	partialPath, partialEvents := startLimitedPlan("web1,=phantom")
+	partialID, _ := strconv.ParseInt(strings.TrimPrefix(partialPath, "/runs/"), 10, 64)
+	partialRun, err := e.st.Run(context.Background(), partialID)
+	if err != nil || partialRun.Status != store.StatusSucceeded {
+		t.Errorf("partial plan run = %+v, %v", partialRun, err)
+	}
+	if joined := strings.Join(partialEvents, "\n"); !strings.Contains(joined, "The host limit names hosts this project doesn't have: phantom") || strings.Contains(strings.ToLower(joined), "alert") {
+		t.Errorf("partial plan log has wrong message:\n%s", joined)
+	}
+
+	for pattern, message := range map[string]string{
+		"web[":                    "invalid glob",
+		"~(":                      "invalid regular expression",
+		"-web3":                   "start with -",
+		"web\n3":                  "control characters",
+		"web\u202e1":              "non-printable characters",
+		"\xff":                    "valid UTF-8",
+		strings.Repeat("x", 1025): "longer than 1024 characters",
+	} {
+		resp, err := e.PostForm(e.base+project+"/plan", url.Values{"csrf": {e.csrf(project)}, "limit": {pattern}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		bodyBytes, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := string(bodyBytes)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("invalid limit %q: status %d, want 400", pattern, resp.StatusCode)
+		}
+		if !strings.Contains(body, `name="limit"`) {
+			t.Errorf("form did not show the limit field for %q:\n%s", pattern, body)
+		}
+		if !strings.ContainsAny(pattern, "\r\n\t") && !strings.Contains(body, `value="`+strings.TrimSpace(pattern)+`"`) {
+			t.Errorf("form did not preserve invalid limit %q:\n%s", pattern, body)
+		}
+		if !strings.Contains(body, `class="error"`) {
+			t.Errorf("form did not show a validation error for %q:\n%s", pattern, body)
+		}
+		if !strings.Contains(body, message) {
+			t.Errorf("form error for %q does not explain the problem %q:\n%s", pattern, message, body)
+		}
 	}
 }
 

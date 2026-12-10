@@ -177,16 +177,20 @@ func (r *Runner) HasFile(ctx context.Context, id int64, name string) bool {
 	return ok
 }
 
-// StartPlan queues a plan of p with vars, values for variables in
-// p.PlanVars by name, and returns the run's ID at once. A var PlanVarEnv
-// refuses is an error and starts nothing. When the plan finishes with
-// changes or fails, p's webhook and email hear about it.
-func (r *Runner) StartPlan(ctx context.Context, p store.Project, userID int64, vars map[string]string) (int64, error) {
+// StartPlan queues a plan of p limited to limit, with vars, values for
+// variables in p.PlanVars by name, and returns the run's ID at once. A
+// limit or var PlanVarEnv refuses is an error and starts nothing. When the
+// plan finishes with changes or fails, p's webhook and email hear about it.
+func (r *Runner) StartPlan(ctx context.Context, p store.Project, userID int64, vars map[string]string, limit string) (int64, error) {
+	limit, err := ValidatePlanLimit(limit)
+	if err != nil {
+		return 0, err
+	}
 	env, err := PlanVarEnv(p, vars)
 	if err != nil {
 		return 0, err
 	}
-	id, err := r.Store.CreateRunEnv(ctx, p.ID, store.KindPlan, userID, env)
+	id, err := r.Store.CreatePlanRun(ctx, p.ID, userID, env, limit)
 	if err != nil {
 		return 0, err
 	}
@@ -258,18 +262,25 @@ func (r *Runner) StartEvent(ctx context.Context, p store.Project, rule store.Eve
 	return id, nil
 }
 
-// eventInput adds what run id took from the event that started it to env,
-// and returns its -limit argument, if any.
-func (r *Runner) eventInput(id int64, env []string) ([]string, []string, error) {
+// eventInput adds what run id took from its event or browser form to env,
+// and returns its -limit argument, if any, plus whether an event rule
+// started the run.
+func (r *Runner) eventInput(id int64, env []string) ([]string, []string, bool, error) {
 	in, err := r.Store.RunEventInput(context.Background(), id)
 	if err != nil {
-		return nil, env, err
+		return nil, env, false, err
 	}
 	var limit []string
+	var fromEvent bool
 	if in.Limit != "" {
 		limit = []string{"-limit=" + in.Limit}
+		rn, err := r.Store.Run(context.Background(), id)
+		if err != nil {
+			return nil, env, false, err
+		}
+		fromEvent = rn.EventRule != ""
 	}
-	return limit, append(slices.Clip(env), in.Env...), nil
+	return limit, append(slices.Clip(env), in.Env...), fromEvent, nil
 }
 
 // MaxPlanVar is the longest value, in bytes, a plan's variable may have.
@@ -610,12 +621,17 @@ func (r *Runner) scrub(id int64, s string) string {
 // alert named had no drift when it was never checked.
 var ErrNoHost = errors.New("the alert's host isn't in this project: -limit matched no host, so nothing was checked")
 
-// limitUnmatched notes, from conn3x's warnings, whether an event's -limit
-// matched no host at all, and which "=host" terms matched none even when
-// others did (Conn3x v0.26.0 and later name each).
+// ErrPlanNoHost is a plan's -limit that matched no host in the project, so
+// nothing was planned.
+var ErrPlanNoHost = errors.New("the host limit matched no host in this project, so nothing was planned")
+
+// limitUnmatched notes, from conn3x's warnings, whether a -limit matched
+// no host at all, and which "=host" terms matched none even when others
+// did (Conn3x v0.26.0 and later name each).
 type limitUnmatched struct {
-	none  bool
-	terms []string
+	fromEvent bool
+	none      bool
+	terms     []string
 }
 
 func (u *limitUnmatched) watch(record func(conn3xexec.Event) error) func(conn3xexec.Event) error {
@@ -634,23 +650,31 @@ func (u *limitUnmatched) watch(record func(conn3xexec.Event) error) func(conn3xe
 	}
 }
 
-// none is ErrNoHost when an event's -limit matched no host at all, so the
-// run checked nothing, and nil otherwise.
+// noneErr is ErrNoHost (for event runs) or ErrPlanNoHost (for normal
+// plans) when -limit matched no host at all, so the run checked nothing,
+// and nil otherwise.
 func (u *limitUnmatched) noneErr(limit []string) error {
 	if len(limit) > 0 && u.none {
-		return ErrNoHost
+		if u.fromEvent {
+			return ErrNoHost
+		}
+		return ErrPlanNoHost
 	}
 	return nil
 }
 
-// partial says which of the alert's hosts weren't checked while others
-// were, or "". The hosts that were checked keep their result: drift on
-// web1 is still drift, and still corrected, when ghost isn't in the project.
+// partial says which limited hosts weren't checked while others were, or
+// "". The hosts that were checked keep their result: drift on web1 is
+// still drift, and still corrected, when ghost isn't in the project.
 func (u *limitUnmatched) partial(limit []string) string {
 	if len(limit) == 0 || u.none || len(u.terms) == 0 {
 		return ""
 	}
-	return "the alert names hosts this project doesn't have: " + strings.Join(u.terms, ", ") + ". They weren't checked"
+	what := "the host limit"
+	if u.fromEvent {
+		what = "the alert"
+	}
+	return what + " names hosts this project doesn't have: " + strings.Join(u.terms, ", ") + ". They weren't checked"
 }
 
 // ErrLocalState is a configuration without a remote backend.
@@ -709,7 +733,7 @@ func (r *Runner) checkout(ctx context.Context, id int64, p store.Project, sha st
 // doPlan plans and saves the plan file. after, when set, reads the plan in
 // the checkout, c.Dir, before it's removed.
 func (r *Runner) doPlan(ctx context.Context, id int64, p store.Project, env []string, after func(c *conn3xexec.Conn3x) error) error {
-	limit, env, err := r.eventInput(id, env)
+	limit, env, fromEvent, err := r.eventInput(id, env)
 	if err != nil {
 		return err
 	}
@@ -736,8 +760,8 @@ func (r *Runner) doPlan(ctx context.Context, id int64, p store.Project, env []st
 		return ErrLocalState
 	}
 	args := append([]string{"plan", "-input=false", "-out=plan.bin"}, limit...)
-	r.note(id, "conn3x "+strings.Join(args, " "))
-	var unmatched limitUnmatched
+	r.note(id, conn3xCommandLine(args))
+	unmatched := limitUnmatched{fromEvent: fromEvent}
 	planErr := c.Run(ctx, unmatched.watch(r.record(id)), args[0], args[1:]...)
 	if planErr != nil {
 		return fmt.Errorf("plan: %w", planErr)
@@ -761,7 +785,7 @@ func (r *Runner) doPlan(ctx context.Context, id int64, p store.Project, env []st
 // doDrift refreshes the state against the hosts without planning any
 // change. -detailed-exitcode makes conn3x exit 2 when something drifted.
 func (r *Runner) doDrift(ctx context.Context, id int64, p store.Project, env []string) error {
-	limit, env, err := r.eventInput(id, env)
+	limit, env, fromEvent, err := r.eventInput(id, env)
 	if err != nil {
 		return err
 	}
@@ -784,9 +808,9 @@ func (r *Runner) doDrift(ctx context.Context, id int64, p store.Project, env []s
 		return ErrLocalState
 	}
 	args := append([]string{"plan", "-refresh-only", "-detailed-exitcode", "-input=false", "-out=plan.bin"}, limit...)
-	r.note(id, "conn3x "+strings.Join(args, " "))
+	r.note(id, conn3xCommandLine(args))
 	outcome := store.OutcomeClean
-	var unmatched limitUnmatched
+	unmatched := limitUnmatched{fromEvent: fromEvent}
 	err = c.Run(ctx, unmatched.watch(r.record(id)), args[0], args[1:]...)
 	var exit *conn3xexec.ExitError
 	if errors.As(err, &exit) && exit.Code == 2 {
@@ -972,6 +996,21 @@ func (r *Runner) record(id int64) func(conn3xexec.Event) error {
 		}
 		return r.emit(id, ev.Raw)
 	}
+}
+
+// conn3xCommandLine formats a conn3x invocation for run logs, quoting any
+// -limit= value so spaces or flag-like text inside a host pattern don't read
+// as separate command-line flags.
+func conn3xCommandLine(args []string) string {
+	formatted := make([]string, len(args))
+	for i, arg := range args {
+		if limit, ok := strings.CutPrefix(arg, "-limit="); ok {
+			formatted[i] = fmt.Sprintf("-limit=%q", limit)
+		} else {
+			formatted[i] = arg
+		}
+	}
+	return "conn3x " + strings.Join(formatted, " ")
 }
 
 // note adds a line of conn3x-ui's own to the run, as a conn3x_ui event, so
