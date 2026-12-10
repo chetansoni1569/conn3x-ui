@@ -498,11 +498,14 @@ func TestPlanLimit(t *testing.T) {
 
 	var lastPlanPath string
 	var lastPlanID int64
-	for _, pattern := range []string{"web*", " web3 "} {
+	for _, pattern := range []string{"web*", "web1 -destroy", " web3 "} {
 		runPath, events := startLimitedPlan(pattern)
 		want := strings.TrimSpace(pattern)
-		if joined := strings.Join(events, "\n"); !strings.Contains(joined, "conn3x plan -input=false -out=plan.bin -limit="+want) {
-			t.Errorf("plan did not receive the -limit argument for %q:\n%s", want, joined)
+		wantCmd := fmt.Sprintf("conn3x plan -input=false -out=plan.bin -limit=%q", want)
+		if joined := strings.Join(events, "\n"); !strings.Contains(joined, wantCmd) {
+			t.Errorf("plan did not log quoted -limit argument %q:\n%s", wantCmd, joined)
+		} else if strings.Contains(joined, " -limit="+want) {
+			t.Errorf("plan logged unquoted -limit=%s:\n%s", want, joined)
 		} else if !strings.Contains(joined, `arguments ["-json","-input=false","-out=plan.bin","-limit=`+want+`"]`) {
 			t.Errorf("limit %q was not passed as one argument:\n%s", want, joined)
 		}
@@ -559,10 +562,10 @@ func TestPlanLimit(t *testing.T) {
 	ghostPath, _ := startLimitedPlan("ghost")
 	ghostID, _ := strconv.ParseInt(strings.TrimPrefix(ghostPath, "/runs/"), 10, 64)
 	ghostRun, err := e.st.Run(context.Background(), ghostID)
-	if err != nil || ghostRun.Status != store.StatusFailed || !strings.Contains(ghostRun.Error, "the host limit matched no host in this project") || strings.Contains(strings.ToLower(ghostRun.Error), "alert") {
+	if err != nil || ghostRun.Status != store.StatusFailed || !strings.Contains(ghostRun.Error, "the host limit matched no host in this project, so nothing was planned") || strings.Contains(strings.ToLower(ghostRun.Error), "alert") {
 		t.Errorf("unmatched plan run = %+v, %v", ghostRun, err)
 	}
-	if _, body := e.get(ghostPath); strings.Contains(strings.ToLower(body), "alert") || !strings.Contains(body, "the host limit matched no host in this project") {
+	if _, body := e.get(ghostPath); strings.Contains(strings.ToLower(body), "alert") || !strings.Contains(body, "the host limit matched no host in this project, so nothing was planned") {
 		t.Errorf("unmatched plan page has wrong message:\n%s", body)
 	}
 
@@ -581,6 +584,8 @@ func TestPlanLimit(t *testing.T) {
 		"~(":                      "invalid regular expression",
 		"-web3":                   "start with -",
 		"web\n3":                  "control characters",
+		"web\u202e1":              "non-printable characters",
+		"\xff":                    "valid UTF-8",
 		strings.Repeat("x", 1025): "longer than 1024 characters",
 	} {
 		resp, err := e.PostForm(e.base+project+"/plan", url.Values{"csrf": {e.csrf(project)}, "limit": {pattern}})

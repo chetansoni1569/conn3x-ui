@@ -623,7 +623,7 @@ var ErrNoHost = errors.New("the alert's host isn't in this project: -limit match
 
 // ErrPlanNoHost is a plan's -limit that matched no host in the project, so
 // nothing was planned.
-var ErrPlanNoHost = errors.New("the host limit matched no host in this project, so nothing was checked")
+var ErrPlanNoHost = errors.New("the host limit matched no host in this project, so nothing was planned")
 
 // limitUnmatched notes, from conn3x's warnings, whether a -limit matched
 // no host at all, and which "=host" terms matched none even when others
@@ -760,7 +760,7 @@ func (r *Runner) doPlan(ctx context.Context, id int64, p store.Project, env []st
 		return ErrLocalState
 	}
 	args := append([]string{"plan", "-input=false", "-out=plan.bin"}, limit...)
-	r.note(id, "conn3x "+strings.Join(args, " "))
+	r.note(id, conn3xCommandLine(args))
 	unmatched := limitUnmatched{fromEvent: fromEvent}
 	planErr := c.Run(ctx, unmatched.watch(r.record(id)), args[0], args[1:]...)
 	if planErr != nil {
@@ -808,7 +808,7 @@ func (r *Runner) doDrift(ctx context.Context, id int64, p store.Project, env []s
 		return ErrLocalState
 	}
 	args := append([]string{"plan", "-refresh-only", "-detailed-exitcode", "-input=false", "-out=plan.bin"}, limit...)
-	r.note(id, "conn3x "+strings.Join(args, " "))
+	r.note(id, conn3xCommandLine(args))
 	outcome := store.OutcomeClean
 	unmatched := limitUnmatched{fromEvent: fromEvent}
 	err = c.Run(ctx, unmatched.watch(r.record(id)), args[0], args[1:]...)
@@ -996,6 +996,21 @@ func (r *Runner) record(id int64) func(conn3xexec.Event) error {
 		}
 		return r.emit(id, ev.Raw)
 	}
+}
+
+// conn3xCommandLine formats a conn3x invocation for run logs, quoting any
+// -limit= value so spaces or flag-like text inside a host pattern don't read
+// as separate command-line flags.
+func conn3xCommandLine(args []string) string {
+	formatted := make([]string, len(args))
+	for i, arg := range args {
+		if limit, ok := strings.CutPrefix(arg, "-limit="); ok {
+			formatted[i] = fmt.Sprintf("-limit=%q", limit)
+		} else {
+			formatted[i] = arg
+		}
+	}
+	return "conn3x " + strings.Join(formatted, " ")
 }
 
 // note adds a line of conn3x-ui's own to the run, as a conn3x_ui event, so

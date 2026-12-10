@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // MaxPlanLimit is the longest host pattern a browser-started plan may take.
@@ -18,12 +19,18 @@ var planLimitSubscript = regexp.MustCompile(`^([^\[\]*?]+)\[(-?[0-9]+)?(:)?(-?[0
 
 // ValidatePlanLimit trims and validates a Conn3x host pattern.
 func ValidatePlanLimit(raw string) (string, error) {
+	if !utf8.ValidString(raw) {
+		return "", fmt.Errorf("host limit must be valid UTF-8")
+	}
 	value := strings.TrimSpace(raw)
 	if len([]rune(value)) > MaxPlanLimit {
 		return "", fmt.Errorf("host limit is longer than %d characters", MaxPlanLimit)
 	}
 	if strings.ContainsFunc(value, unicode.IsControl) {
 		return "", fmt.Errorf("host limit can't contain control characters")
+	}
+	if strings.ContainsFunc(value, func(r rune) bool { return !unicode.IsPrint(r) }) {
+		return "", fmt.Errorf("host limit can't contain non-printable characters")
 	}
 	if strings.HasPrefix(value, "-") {
 		return "", fmt.Errorf("host limit can't start with -")
