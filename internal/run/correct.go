@@ -216,7 +216,14 @@ func (r *Runner) notifyScheduled(p store.Project, id int64, status, outcome, tex
 	if !r.hasNotifier(id, p) {
 		return
 	}
-	r.sendNotification(p, id, status, outcome, r.eventHosts(context.Background(), id), text)
+	bg := context.Background()
+	var limit string
+	if rn, err := r.Store.Run(bg, id); err != nil {
+		r.Log.Printf("run %d: %v", id, err)
+	} else {
+		limit = rn.Limit
+	}
+	r.sendNotification(p, id, status, outcome, limit, r.eventHosts(bg, id), text)
 }
 
 // upperFirst is s with its first letter a capital.
