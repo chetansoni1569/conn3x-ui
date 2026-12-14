@@ -619,6 +619,7 @@ func serve(listen, data, dsn string, keySrc keySource, publicURL string, oc oidc
 	if err != nil {
 		return err
 	}
+	defer runner.Wait() // on every return, before st closes: Reap's notices may still be going out
 	runner.PublicURL = publicURL
 	runner.Retention = retention
 	runner.Sandbox = sandboxed
@@ -644,13 +645,16 @@ func serve(listen, data, dsn string, keySrc keySource, publicURL string, oc oidc
 		srv.Shutdown(shutdown)
 	}()
 	log.Printf("conn3x-ui listening on http://%s", listen)
-	if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
-		return err
+	err = srv.ListenAndServe()
+	if errors.Is(err, http.ErrServerClosed) {
+		err = nil
+	} else {
+		stop() // it never served, as when the port is taken: stop the schedule and the runs too
 	}
 	<-scheduled   // so no drift check starts after Wait
 	runner.Wait() // conn3x got the interrupt too; let it release its locks
 	runner.Leave()
-	return nil
+	return err
 }
 
 // sandboxRuns says whether runs are sandboxed, for -sandbox's mode, and
