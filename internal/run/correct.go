@@ -213,7 +213,9 @@ func (r *Runner) notifyScheduled(p store.Project, id int64, status, outcome, tex
 	}
 	bg := context.Background()
 	var limit string
-	if rn, err := r.Store.Run(bg, id); err == nil {
+	if rn, err := r.Store.Run(bg, id); err != nil {
+		r.Log.Printf("run %d: %v", id, err)
+	} else {
 		limit = rn.Limit
 	}
 	r.sendNotification(p, id, status, outcome, limit, r.eventHosts(bg, id), text)

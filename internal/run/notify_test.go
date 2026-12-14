@@ -324,7 +324,7 @@ func TestNotifyPlanAndApply(t *testing.T) {
 
 	t.Run("limited failed plan and apply carry limit", func(t *testing.T) {
 		pFail := newProject("broken-lim", "plan_fail", "ops@example.com")
-		planID, err := runner.StartPlan(ctx, pFail, aliceID, nil, "web*")
+		_, err := runner.StartPlan(ctx, pFail, aliceID, nil, "web*")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -340,7 +340,7 @@ func TestNotifyPlanAndApply(t *testing.T) {
 		}
 
 		pApply := newProject("apply-lim", "apply_fail", "ops@example.com")
-		planID, err = runner.StartPlan(ctx, pApply, aliceID, nil, "web1")
+		planID, err := runner.StartPlan(ctx, pApply, aliceID, nil, "web1")
 		if err != nil {
 			t.Fatal(err)
 		}
