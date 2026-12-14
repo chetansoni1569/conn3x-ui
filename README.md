@@ -327,7 +327,7 @@ Add a **drift webhook** to hear about it. When a check finds drift, or fails, th
 }
 ```
 
-`link` is the run's path on the UI. Start the UI with `-public-url https://conn3x.example.com` and the payload also has `url`, the full address, and `text` ends with it. `text` is a one-line summary, for chat webhooks that read a `text` field. A failed check has `"status": "failed"` and an empty `outcome`. If the webhook fails, the log says so and the run stands as it ended.
+`link` is the run's path on the UI. Start the UI with `-public-url https://conn3x.example.com` and the payload also has `url`, the full address, and `text` ends with it. `limit` is the run's host limit, omitted when the run has none; for event-rule runs, it contains the `=host` list. `text` is a one-line summary, for chat webhooks that read a `text` field. A failed check has `"status": "failed"` and an empty `outcome`. If the webhook fails, the log says so and the run stands as it ended.
 
 When a check corrects or converges, the webhook hears twice: once for the drift, and once for what came of it. A plan that waits has `"outcome": "waiting"`, its `run_id` is the plan's, and `text` says why it waits. An apply the schedule made has `"outcome": "corrected"` when it succeeds, or its `status` when it doesn't. A plan that found nothing to change sends nothing more.
 
